@@ -799,6 +799,7 @@ export class ExtensionDriver implements GeminiDriver {
           ...(opts.conversationId ? { conversationId: opts.conversationId } : {}),
           ...(opts.responseId ? { responseId: opts.responseId } : {}),
           ...(opts.choiceId ? { choiceId: opts.choiceId } : {}),
+          resilientOnDisconnect: true,
           authUser: opts.authUser ?? this.config.authUser,
           timeoutMs: remainingRpcTimeoutMs,
         },
@@ -806,6 +807,7 @@ export class ExtensionDriver implements GeminiDriver {
         {
           onProgress: opts.onProgress,
           hardTimeoutMs,
+          resilientOnDisconnect: true,
         },
       );
     } finally {
