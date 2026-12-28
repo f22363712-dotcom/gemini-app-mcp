@@ -159,7 +159,7 @@ export interface InternalJobState {
 const MAX_RETAINED_TERMINAL_JOBS = 25;
 const MAX_CONCURRENT_DOM_JOBS = Number.POSITIVE_INFINITY;
 const MIN_DOM_FALLBACK_BUDGET_MS = 15_000;
-const SYNC_WAIT_SOFT_CAP_MS = 135_000;
+export const SYNC_WAIT_SOFT_CAP_MS = 60_000;
 const RECENT_JOB_WINDOW_MS = 10 * 60_000;
 const AUTH_SLOT_COOLDOWN_MS = 5 * 60_000;
 const STALE_JOB_LEASE_TTL_MS = 15 * 60_000;
@@ -1689,7 +1689,7 @@ export class JobManager {
       job.deadlineTimer.unref?.();
       try {
         // Keep per-sessionKey serialization through full fast-job settlement & cursor persistence
-        // even when earlier asks returned early via wait=false or 135s soft handoff.
+        // even when earlier asks returned early via wait=false or 60s soft handoff.
         if (prevSessionFastTail) {
           await prevSessionFastTail.catch(() => {});
         }
@@ -2350,7 +2350,7 @@ export class JobManager {
           result: {
             ok: true,
             handedOffToAsync: true,
-            note: `Task is still running after ${Math.round(syncWaitCapMs / 1000)}s and was handed off to async mode to avoid MCP host hard timeouts. Poll with gemini_poll(jobId="${jobId}", waitMs=0).`,
+            note: `Task is still running after ${Math.round(syncWaitCapMs / 1000)}s and was handed off to async mode to preserve caller prompt cache and avoid MCP host hard timeouts. Poll with gemini_poll(jobId="${jobId}", waitMs=55000).`,
             job: this.formatSnapshot(job),
             session: job.session,
           },
@@ -2772,7 +2772,7 @@ export class JobManager {
         return {
           ok: true,
           handedOffToAsync: true,
-          note: `Dual-model cross-review (Carbon + Neon) is still running after ${Math.round(syncWaitCapMs / 1000)}s and was handed off to async mode. Poll with gemini_poll(jobId="${jobId}", waitMs=0).`,
+          note: `Dual-model cross-review (Carbon + Neon) is still running after ${Math.round(syncWaitCapMs / 1000)}s and was handed off to async mode to preserve caller prompt cache. Poll with gemini_poll(jobId="${jobId}", waitMs=55000).`,
           job: this.formatSnapshot(job),
           session: job.session,
         };

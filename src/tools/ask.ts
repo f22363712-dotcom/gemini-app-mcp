@@ -79,7 +79,7 @@ const ASK_INPUT = {
   wait: z
     .boolean()
     .default(true)
-    .describe("Wait synchronously (auto-hands off to async jobId at 135s); false returns jobId immediately."),
+    .describe("Wait synchronously (auto-hands off to async jobId at 60s to preserve caller prompt cache); false returns jobId immediately (prefer false for heavy >60s tasks)."),
   researchPlanAction: z
     .enum(["auto_confirm", "pause"])
     .default("auto_confirm")
@@ -154,7 +154,7 @@ const POLL_INPUT = {
     .min(0)
     .max(120_000)
     .default(25_000)
-    .describe("Wait duration in ms (default 25000; 0 for immediate snapshot)."),
+    .describe("Wait duration in ms (default 25000; recommended 55000 for multi-minute jobs to keep caller prompt cache warm while returning immediately on completion; 0 for instant snapshot; avoid <25000 tight loops or >60000 cache-expiry stalls)."),
   maxResponseChars: z
     .number()
     .int()
@@ -309,7 +309,7 @@ export function registerAskTools(
     {
       title: "Poll Or Drive Async Gemini Job",
       description:
-        "Wait up to 25s (default) for `jobId` or stateless `hdl_*` recoveryHandle to finish or await research plan confirmation. Use `waitMs=0` for an instant snapshot, or `action='confirm_research_plan'|'cancel'`. Avoid tight polling loops.",
+        "Wait up to 25s (default; pass waitMs=55000 for multi-minute jobs to keep caller prompt cache warm while returning immediately on completion) for `jobId` or stateless `hdl_*` recoveryHandle to finish or await research plan confirmation. Use `waitMs=0` for an instant snapshot, or `action='confirm_research_plan'|'cancel'`. Avoid tight polling loops (<25s) or >60s stalls.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,

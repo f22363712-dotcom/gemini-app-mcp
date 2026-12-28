@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { expect, it, vi } from "vitest";
-import { JobManager } from "../src/core/job-manager.js";
+import { JobManager, SYNC_WAIT_SOFT_CAP_MS } from "../src/core/job-manager.js";
 import { SessionStore } from "../src/core/session-store.js";
 import type { GeminiDriver } from "../src/drivers/types.js";
 import { registerChatTools } from "../src/tools/chat.js";
@@ -1381,6 +1381,8 @@ it("v2.8: tracks wait=false progress/updatedAt, guards async kickoff preambles f
     });
     expect(slowRes.ok).toBe(true);
     expect(slowRes.handedOffToAsync).toBe(true);
+    expect(SYNC_WAIT_SOFT_CAP_MS).toBe(60_000);
+    expect(slowRes.note).toContain("waitMs=55000");
     expect(slowRes.job?.status).toBe("running");
     const slowDone = await manager.pollJob(slowRes.job!.jobId, { waitMs: 2_000 });
     expect(slowDone.status).toBe("completed");
