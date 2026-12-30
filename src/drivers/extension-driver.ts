@@ -649,7 +649,7 @@ export class ExtensionDriver implements GeminiDriver {
       (!opts.model && feature !== "create_image") ||
       (typeof opts.model === "string" && /carbon|argon|^auto$|^gemini-auto$/i.test(opts.model.trim()));
     const timeoutMs =
-      opts.timeoutMs ?? (feature === "deep_research" ? 600_000 : isCarbon ? 420_000 : 180_000);
+      opts.timeoutMs ?? (feature === "deep_research" || isCarbon ? 600_000 : 180_000);
     const startedAt = Date.now();
     const preUploadDeadline = startedAt + timeoutMs;
     const uploadAbort = new AbortController();
@@ -761,10 +761,13 @@ export class ExtensionDriver implements GeminiDriver {
       }
     }
     const uploadSlackMs =
-      remainingExtensionUploadBytes > 4 * 1024 * 1024
-        ? Math.min(360_000, Math.ceil(remainingExtensionUploadBytes / (128 * 1024)) * 1_000)
+      serializedFiles && serializedFiles.length > 0
+        ? Math.min(
+            360_000,
+            Math.max(45_000, Math.ceil(remainingExtensionUploadBytes / (128 * 1024)) * 1_000),
+          )
         : 0;
-    const effectiveTimeoutMs = Math.min(900_000, timeoutMs + uploadSlackMs);
+    const effectiveTimeoutMs = Math.min(1_200_000, timeoutMs + uploadSlackMs);
     if (Date.now() >= startedAt + effectiveTimeoutMs) {
       if (stagedBlobIds.length > 0) this.bridge.releaseUploadBlobs(stagedBlobIds);
       throw new Error("FAST_TIMEOUT: Fast generation timed out before submitting RPC.");

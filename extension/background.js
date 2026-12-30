@@ -2042,7 +2042,33 @@ function invalidateAppTokenCache(authSlot) {
   }
 }
 
-async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
+function raceWithAbortSignal(promise, parentSignal) {
+  if (!parentSignal) return promise;
+  if (parentSignal.aborted) {
+    return Promise.reject(parentSignal.reason || new Error("FAST_CANCELLED: Aborted by caller."));
+  }
+  if (typeof parentSignal.addEventListener !== "function") return promise;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(parentSignal.reason || new Error("FAST_CANCELLED: Aborted by caller."));
+    parentSignal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        if (typeof parentSignal.removeEventListener === "function") {
+          parentSignal.removeEventListener("abort", onAbort);
+        }
+        resolve(val);
+      },
+      (err) => {
+        if (typeof parentSignal.removeEventListener === "function") {
+          parentSignal.removeEventListener("abort", onAbort);
+        }
+        reject(err);
+      },
+    );
+  });
+}
+
+async function fetchAppBootstrapTokens(authSlot, forceRefresh = false, parentSignal = null) {
   const key = String(authSlot);
   const now = Date.now();
   const cached = appTokenCache.get(key);
@@ -2063,9 +2089,10 @@ async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
 
   const existingPromise = inFlightTokenFetches.get(key);
   if (existingPromise) {
-    return existingPromise;
+    return raceWithAbortSignal(existingPromise, parentSignal);
   }
 
+  let watchdogTimer = null;
   const fetchPromise = (async () => {
     const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
     const runBootstrapFetch = async (cacheMode, timeoutMs) => {
@@ -2082,7 +2109,7 @@ async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
           )
         : null;
       try {
-        return await fetch(`${base}/app`, {
+        const res = await fetch(`${base}/app`, {
           method: "GET",
           credentials: "include",
           redirect: "manual",
@@ -2090,6 +2117,20 @@ async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
           headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
           ...(controller ? { signal: controller.signal } : {}),
         });
+        if (
+          res.type === "opaqueredirect" ||
+          (res.status >= 300 && res.status < 400) ||
+          res.status === 401 ||
+          res.status === 403
+        ) {
+          throw new Error("NEEDS_LOGIN: Google session is not signed in or expired in Chrome.");
+        }
+        if (!res.ok) {
+          throw new Error(`FAST_PROTOCOL_MISMATCH: Gemini /app bootstrap returned HTTP ${res.status}.`);
+        }
+        // Keep the abort timer armed through res.text() so a stalled body stream cannot deadlock single-flight callers.
+        const html = await res.text();
+        return { res, html };
       } catch (err) {
         const reason = controller?.signal?.reason;
         if (reason instanceof Error) throw reason;
@@ -2147,16 +2188,24 @@ async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
       return null;
     };
 
-    let res;
+    let html;
     try {
-      res = await runBootstrapFetch("no-store", 18_000);
+      ({ html } = await runBootstrapFetch("no-store", 18_000));
     } catch (firstErr) {
       const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
       if (/FAST_TIMEOUT:|aborted|Failed to fetch|network/i.test(firstMsg)) {
         try {
-          res = await runBootstrapFetch("reload", 15_000);
+          ({ html } = await runBootstrapFetch("reload", 15_000));
         } catch (secondErr) {
-          const rescued = await tryRescueTokensFromOpenTab();
+          let rescueTimer = null;
+          const rescued = await Promise.race([
+            tryRescueTokensFromOpenTab().catch(() => null),
+            new Promise((resolve) => {
+              rescueTimer = setTimeout(() => resolve(null), 5_000);
+            }),
+          ]).finally(() => {
+            if (rescueTimer) clearTimeout(rescueTimer);
+          });
           if (rescued) {
             appTokenCache.set(key, rescued);
             if (chrome.storage?.session?.set) {
@@ -2173,18 +2222,6 @@ async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
         throw firstErr;
       }
     }
-    if (
-      res.type === "opaqueredirect" ||
-      (res.status >= 300 && res.status < 400) ||
-      res.status === 401 ||
-      res.status === 403
-    ) {
-      throw new Error("NEEDS_LOGIN: Google session is not signed in or expired in Chrome.");
-    }
-    if (!res.ok) {
-      throw new Error(`FAST_PROTOCOL_MISMATCH: Gemini /app bootstrap returned HTTP ${res.status}.`);
-    }
-    const html = await res.text();
     const xsrfMatch = SNLM0E_RE.exec(html);
     if (!xsrfMatch?.[1]) {
       throw new Error("NEEDS_LOGIN: Could not extract SNlM0e XSRF token from Gemini /app.");
@@ -2204,14 +2241,28 @@ async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
     return entry;
   })();
 
-  inFlightTokenFetches.set(key, fetchPromise);
-  try {
-    return await fetchPromise;
-  } finally {
-    if (inFlightTokenFetches.get(key) === fetchPromise) {
+  const guardedPromise = Promise.race([
+    fetchPromise,
+    new Promise((_, reject) => {
+      watchdogTimer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              "FAST_TIMEOUT: Gemini /app bootstrap watchdog exceeded 42000ms (releasing single-flight lock).",
+            ),
+          ),
+        42_000,
+      );
+    }),
+  ]).finally(() => {
+    if (watchdogTimer) clearTimeout(watchdogTimer);
+    if (inFlightTokenFetches.get(key) === guardedPromise) {
       inFlightTokenFetches.delete(key);
     }
-  }
+  });
+
+  inFlightTokenFetches.set(key, guardedPromise);
+  return raceWithAbortSignal(guardedPromise, parentSignal);
 }
 
 function withFastUploadSlot(parentSignal, fn) {
@@ -2627,7 +2678,7 @@ function computeUploadAttemptTimeoutMs(sizeBytes, remainingMs) {
           MAX_SINGLE_UPLOAD_ATTEMPT_TIMEOUT_MS,
           Math.max(45_000, Math.ceil(sizeBytes / (400 * 1024)) * 1_000),
         )
-      : 20_000;
+      : 45_000;
   return Math.min(capMs, Math.max(1_000, remainingMs));
 }
 
@@ -2678,7 +2729,7 @@ async function uploadFastAttachment(
         onProgress,
       );
     }
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       if (parentSignal?.aborted) {
         throw parentSignal.reason || new Error("UPLOAD_ABORTED: Parent job cancelled.");
       }
@@ -2768,8 +2819,8 @@ async function uploadFastAttachment(
           (!msg.startsWith("NEEDS_LOGIN:") &&
             !msg.startsWith("FAST_UPLOAD_FALLBACK:") &&
             /failed to fetch|network|econnreset|socket|load failed|err_connection|timeout|aborted/i.test(msg));
-        if (attempt === 0 && isRetryable && uploadDeadline - Date.now() > 700) {
-          await sleepWithAbort(600, parentSignal);
+        if (attempt < 2 && isRetryable && uploadDeadline - Date.now() > 1_200) {
+          await sleepWithAbort(600 * (attempt + 1) + Math.floor(Math.random() * 400), parentSignal);
           if (parentSignal?.aborted) {
             throw parentSignal.reason || new Error("UPLOAD_ABORTED: Parent job cancelled.");
           }
@@ -3329,7 +3380,7 @@ async function batchExecute(authSlot, rpcs, parentSignal = null) {
     if (parentSignal?.aborted) {
       throw parentSignal.reason || new Error("BATCH_ABORTED");
     }
-    const tokens = await fetchAppBootstrapTokens(authSlot, attempt > 0);
+    const tokens = await fetchAppBootstrapTokens(authSlot, attempt > 0, parentSignal);
     if (parentSignal?.aborted) {
       throw parentSignal.reason || new Error("BATCH_ABORTED");
     }
@@ -4408,7 +4459,7 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
     }
     const mc = resolveFastModelConfig(effectiveModel, cachedSlotModels?.hexByTier ?? null);
     const defaultTimeoutMs =
-      feature === "deep_research" ? 600_000 : mc.mode === 8 ? 420_000 : 180_000;
+      feature === "deep_research" || mc.mode === 8 ? 600_000 : 180_000;
     const timeoutMs = Math.min(7_200_000, Math.max(10_000, Number(params.timeoutMs) || defaultTimeoutMs));
     // Honor caller's exact timeoutMs (never silently inflate 180s to 360s).
     const hardTimeoutMs = timeoutMs;
@@ -4510,7 +4561,7 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
           throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
         }
         const remainingHardMs = Math.max(5_000, deadline - Date.now());
-        const tokens = await fetchAppBootstrapTokens(authSlot, attempt > 0);
+        const tokens = await fetchAppBootstrapTokens(authSlot, attempt > 0, jobController?.signal ?? null);
         if (jobController?.signal.aborted) {
           throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
         }

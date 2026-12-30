@@ -19,7 +19,7 @@
 - **默认全程零标签页**：常规对话、文件/目录上传（≤64KB 文本/代码自动内联）、`create_image` 生图、`gemini_get_conversation` 读取对话、`gemini_list_notebooks`（`notebookIds` 挂载 NotebookLM）、`gemini_list_gems`（`gemId`）、`gemini_tasks`（云端定时任务）、`gemini_usage` 与 `gemini_status`（默认 `ensureOpen=false`）全部走 Chrome MV3 Service Worker 直连，不打开浏览器标签页。
 - **零残留历史清理**：一次性 `gemini_ask` 调用默认注入原生临时对话标记并配合持久化 `CleanupQueue` 兜底删除，即便思考中途取消或超时也不会污染你的 Gemini 侧边栏。需要保留多轮上下文时传 `keepInHistory: true` 或 `sessionKey` 即可。
 - **Deep Research 云端脱钩**：仅在确认 `"Start research"` 阶段短时使用后台标签页，确认后立刻关闭，后续 5–45 分钟零标签页轮询云端直至出稿。
-- **无锁并发、默认 Carbon 高思考与长任务韧性**：默认路由至 `Carbon` 并开启高思考模式（默认 420s 超时，流式超时时自动保留已输出正文并标记 `partial: true`，永不默认降级到 `Hydrogen`）；支持 `Carbon` + `Neon` 零标签页双路并行调研、60s 同步软转异步、`saveToFile` 落盘全文时内联自动瘦身为 2,500 字预览、可选多账号槽位负载均衡（`GEMINI_AUTH_USER_POOL=0,1` 或在 `bridge.json` 配置 `authUserPool`）以及 `gemini_poll(jobIds=[...])` 批量轮询。
+- **无锁并发、默认 Carbon 高思考与长任务韧性**：默认路由至 `Carbon` 并开启高思考模式（默认 600s 超时，流式超时时自动保留已输出正文并标记 `partial: true`，永不默认降级到 `Hydrogen`）；支持 `Carbon` + `Neon` 零标签页双路并行调研、60s 同步软转异步、`saveToFile` 落盘全文时内联自动瘦身为 2,500 字预览、可选多账号槽位负载均衡（`GEMINI_AUTH_USER_POOL=0,1` 或在 `bridge.json` 配置 `authUserPool`）以及 `gemini_poll(jobIds=[...])` 批量轮询。
 - **真正零 Playwright 纯扩展运行**：扩展模式核心链路零顶层 `playwright` 导入，配合 `npm install --omit=optional` 即可轻量启动，无需下载浏览器内核。
 - **内置本地 OpenAI 兼容 HTTP 网关（`http://127.0.0.1:17321/v1`）**：在守护进程同端口复用 `bridge.json` Bearer 鉴权暴露 `GET /v1/models`（支持 `?include_notebooks=1` 自动列出你的 NotebookLM 笔记本）、`POST /v1/chat/completions`（流式 SSE / 非流式 JSON，内置 `gemini-fast` / `gemini-carbon` / `gemini-council` / `gemini-council-brief` / `gemini-notebook:<id>`）与 `POST /v1/images/generations`（零标签页生图返回 `b64_json`），让任意本地应用或 OpenAI SDK 零账单直连。
 

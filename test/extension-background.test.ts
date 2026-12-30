@@ -2351,7 +2351,7 @@ it("fetches large attachments via local blobId endpoint, uploads in 1 MiB resuma
   const smallTimeout = vm.runInContext(`computeUploadAttemptTimeoutMs(1024 * 1024, 120_000)`, context);
   const midTimeout = vm.runInContext(`computeUploadAttemptTimeoutMs(37 * 1024 * 1024, 300_000)`, context);
   const bigTimeout = vm.runInContext(`computeUploadAttemptTimeoutMs(100 * 1024 * 1024, 300_000)`, context);
-  expect(smallTimeout).toBe(20_000);
+  expect(smallTimeout).toBe(45_000);
   expect(midTimeout).toBeGreaterThan(90_000);
   expect(midTimeout).toBeLessThanOrEqual(180_000);
   expect(bigTimeout).toBe(180_000);

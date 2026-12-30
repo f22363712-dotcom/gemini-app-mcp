@@ -520,3 +520,183 @@ describe("Single-account high concurrency & resilient channel upgrades", () => {
     }
   });
 });
+
+describe("timeout & deadlock regressions (2026-12-30)", () => {
+  it("aborts stalled /app bootstrap body read and releases inFlightTokenFetches single-flight lock", async () => {
+    const source = await readWorkerSource();
+    const noListener = { addListener() {} };
+    let bootstrapCall = 0;
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("/app")) {
+        bootstrapCall += 1;
+        if (bootstrapCall <= 2) {
+          // Return HTTP 200 headers immediately, then hang forever while reading body
+          return {
+            ok: true,
+            status: 200,
+            type: "basic",
+            text: () =>
+              new Promise<string>((_resolve, reject) => {
+                init?.signal?.addEventListener(
+                  "abort",
+                  () => {
+                    const err = new Error("aborted");
+                    err.name = "AbortError";
+                    reject(err);
+                  },
+                  { once: true },
+                );
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => '"SNlM0e":"xsrf_after_unlock:1","cfb2h":"boq_test_bl"',
+        };
+      }
+      return { ok: false, status: 404, type: "basic", text: async () => "" };
+    });
+
+    const context = vm.createContext({
+      URL,
+      URLSearchParams,
+      AbortController,
+      setTimeout: (fn: () => void, ms?: number) =>
+        setTimeout(fn, ms === 18_000 || ms === 15_000 || ms === 5_000 || ms === 42_000 ? 20 : ms),
+      clearTimeout,
+      fetch: fetchMock,
+      chrome: {
+        runtime: { onInstalled: noListener, onStartup: noListener, onMessage: noListener },
+        alarms: { create() {}, onAlarm: noListener },
+        storage: {
+          local: { get: async () => ({ token: "t".repeat(32), enabled: false }), set: async () => {} },
+          session: { get: async () => ({}), set: async () => {} },
+        },
+        tabs: { query: async () => [], onRemoved: noListener, onUpdated: noListener },
+        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+      },
+    });
+    vm.runInContext(source, context);
+
+    await expect(vm.runInContext(`fetchAppBootstrapTokens(5, true)`, context)).rejects.toThrow(/FAST_TIMEOUT/i);
+    expect(vm.runInContext(`inFlightTokenFetches.size`, context)).toBe(0);
+
+    const recovered = await vm.runInContext(`fetchAppBootstrapTokens(5, true)`, context) as { xsrf: string };
+    expect(recovered.xsrf).toBe("xsrf_after_unlock:1");
+  });
+
+  it("recovers mid-stream network error via cloud fastGetConversation without prematurely deleting session", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-net-recover-"));
+    const config = {
+      appUrl: "https://gemini.google.com/u/5/app",
+      authUser: "5",
+      sessionsPath: path.join(tmpDir, "sessions.json"),
+      cleanupQueuePath: path.join(tmpDir, "cleanup-queue.json"),
+    };
+    const deleteConversations = vi.fn(async (ids: string[]) => ({ deleted: ids, failed: [] }));
+    const driver = {
+      config,
+      connectionMode: "extension",
+      isConnected: () => true,
+      ensureSessionReady: vi.fn(),
+      deleteConversations,
+      getDiagnostics: () => ({}),
+      fastGenerate: async (opts: { onProgress?: (p: Record<string, unknown>) => void }): Promise<FastGenerateResult> => {
+        opts.onProgress?.({ stage: "thinking", cid: "c_net_rec_1", authUser: "5", elapsedMs: 120 });
+        throw new Error("network error");
+      },
+      fastGetConversation: async () => ({
+        conversationId: "c_net_rec_1",
+        url: `${config.appUrl}/c_net_rec_1`,
+        title: "Net Recovered",
+        inProgress: false,
+        turns: [
+          {
+            index: 0,
+            userText: "audit",
+            rid: "r_net_1",
+            rcid: "rc_net_1",
+            assistantMarkdown: "Cloud report recovered after proxy blip!",
+            assistantPlainText: "Cloud report recovered after proxy blip!",
+            sources: [],
+          },
+        ],
+      }),
+    } as unknown as GeminiDriver;
+
+    const jm = new JobManager(
+      driver,
+      new SessionStore(config.sessionsPath),
+      new CleanupQueue(config.cleanupQueuePath),
+    );
+    try {
+      const res = await jm.submitAsk({
+        prompt: "audit",
+        model: "Carbon",
+        crossReview: false,
+        wait: true,
+        timeoutMs: 30_000,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.job?.status).toBe("completed");
+      expect(res.job?.response?.markdown).toContain("Cloud report recovered after proxy blip!");
+      // Only cleaned up once after successful recovery (never before recovery finishes)
+      expect(deleteConversations).toHaveBeenCalledTimes(1);
+    } finally {
+      jm.dispose();
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("writes status=timed_out to jobs-ledger.json and uses 600s default timeout for Carbon", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-timeout-ledger-"));
+    const config = {
+      appUrl: "https://gemini.google.com/u/5/app",
+      authUser: "5",
+      sessionsPath: path.join(tmpDir, "sessions.json"),
+      cleanupQueuePath: path.join(tmpDir, "cleanup-queue.json"),
+    };
+    const seenTimeoutMs: number[] = [];
+    const driver = {
+      config,
+      connectionMode: "extension",
+      isConnected: () => true,
+      ensureSessionReady: vi.fn(),
+      deleteConversations: vi.fn(async (ids: string[]) => ({ deleted: ids, failed: [] })),
+      getDiagnostics: () => ({}),
+      fastGenerate: async (opts: { timeoutMs?: number }): Promise<FastGenerateResult> => {
+        seenTimeoutMs.push(opts.timeoutMs ?? 0);
+        throw new Error("FAST_TIMEOUT: StreamGenerate exceeded timeoutMs.");
+      },
+    } as unknown as GeminiDriver;
+
+    const jm = new JobManager(
+      driver,
+      new SessionStore(config.sessionsPath),
+      new CleanupQueue(config.cleanupQueuePath),
+    );
+    try {
+      const res = await jm.submitAsk({
+        prompt: "heavy carbon",
+        model: "Carbon",
+        crossReview: false,
+        wait: true,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.job?.status).toBe("timed_out");
+      expect(seenTimeoutMs[0]).toBeGreaterThanOrEqual(595_000);
+      expect(seenTimeoutMs[0]).toBeLessThanOrEqual(600_000);
+
+      const ledgerRaw = JSON.parse(await fs.readFile(path.join(tmpDir, "jobs-ledger.json"), "utf8"));
+      const entry = ledgerRaw.entries.find((e: { jobId: string }) => e.jobId === res.job?.jobId);
+      expect(entry).toBeDefined();
+      expect(entry.status).toBe("timed_out");
+    } finally {
+      jm.dispose();
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+});

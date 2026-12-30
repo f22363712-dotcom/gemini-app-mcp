@@ -174,9 +174,9 @@ describe("v2.12 reliability deep-audit regression suite (Fixes 1..6)", () => {
       atob,
       TextDecoder,
       crypto: { randomUUID: () => "11111111-2222-3333-4444-555555555555" },
-      // Accelerate only the 20_000ms single-attempt upload timeout & 600ms retry backoff
+      // Accelerate the single-attempt upload timeout (45_000ms) & retry backoffs (600..2200ms)
       setTimeout: (fn: () => void, ms?: number) =>
-        setTimeout(fn, ms === 20_000 || ms === 600 ? 20 : ms),
+        setTimeout(fn, ms === 45_000 || ms === 20_000 || (ms !== undefined && ms >= 600 && ms <= 2_200) ? 20 : ms),
       clearTimeout,
       fetch: fetchMock,
       onProgressHook: (p: { stage: string; keepalive?: boolean }) => progressEvents.push(p),

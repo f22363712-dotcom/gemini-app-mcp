@@ -1681,6 +1681,19 @@ export class JobManager {
         job.error = `FAST_TIMEOUT: Job exceeded deadline (${Math.max(0, Date.now() - job.startedAt)}ms) without extension settlement.`;
         job.updatedAt = Date.now();
         this.activeFastJobIds.delete(jobId);
+        void this.jobLedger
+          .upsert({
+            jobId,
+            acceptState: "FAILED",
+            status: "timed_out",
+            error: job.error,
+            requestedModel: opts.model,
+            reportedModel: job.session.currentModel,
+            authUser: job.authUser,
+            accountIdentity: job.accountIdentity,
+            conversationId: job.remoteConversationId,
+          })
+          .catch(() => {});
         void this.driver.cancelFastGenerate?.(jobId).catch(() => {});
         if (ctx.disposable && job.remoteConversationId) {
           void this.finalizeJobCleanup(job).catch(() => {});
@@ -1745,10 +1758,15 @@ export class JobManager {
           res = await runFastGenerateOnce(resolvedAuthUser);
         } catch (firstSlotErr) {
           const firstMsg = errorMessage(firstSlotErr);
-          const isSwDisconnect =
-            /BRIDGE_SW_RESTARTED:|Chrome extension disconnected/i.test(firstMsg);
+          const isCloudRecoverableError =
+            /BRIDGE_SW_RESTARTED:|Chrome extension disconnected|network error|Failed to fetch|Load failed|ERR_HTTP2|ERR_CONNECTION|ECONNRESET|socket hang up|STREAM_IDLE_TIMEOUT|body stream/i.test(
+              firstMsg,
+            ) &&
+            !/NEEDS_LOGIN:|QUOTA_LIMITED:|FAST_CANCELLED:|FAST_UPLOAD_FALLBACK:|MODEL_MISMATCH|MODEL_UNVERIFIED/i.test(
+              firstMsg,
+            );
           if (
-            isSwDisconnect &&
+            isCloudRecoverableError &&
             job.remoteConversationId &&
             !watchdogFired &&
             !job.stopController.signal.aborted &&
@@ -1765,6 +1783,7 @@ export class JobManager {
             let recoveredRes: Awaited<ReturnType<typeof runFastGenerateOnce>> | null = null;
             if (this.driver.isConnected() && !watchdogFired && !job.stopController.signal.aborted) {
               let pollIter = 0;
+              let consecutiveEmptyDone = 0;
               while (Date.now() < ctx.deadline) {
                 if (watchdogFired || job.stopController.signal.aborted) break;
                 try {
@@ -1794,8 +1813,15 @@ export class JobManager {
                     };
                     break;
                   }
+                  if (!conv.inProgress && text.length === 0) {
+                    consecutiveEmptyDone += 1;
+                    if (consecutiveEmptyDone >= 3) break;
+                  } else {
+                    consecutiveEmptyDone = 0;
+                  }
                 } catch {
-                  // transient error during cloud recovery; keep retrying until deadline
+                  consecutiveEmptyDone += 1;
+                  if (consecutiveEmptyDone >= 3 && temporary) break;
                 }
                 pollIter += 1;
                 await delay(Math.min(pollIter < 3 ? 2_000 : 4_000, Math.max(250, ctx.deadline - Date.now())));
@@ -2130,6 +2156,23 @@ export class JobManager {
             "Generation timed out after streaming partial content; partial text was preserved" +
             (job.savedFile ? ` and saved to ${job.savedFile.path}.` : ".");
           job.updatedAt = Date.now();
+          if (!this.disposed) {
+            await this.jobLedger
+              .upsert({
+                jobId,
+                acceptState: "COMPLETED",
+                status: "timed_out",
+                error: job.error,
+                reportedModel: res.reportedModel,
+                modelDowngraded: job.modelDowngraded,
+                responseId: res.responseId ?? undefined,
+                authUser: job.authUser,
+                accountIdentity: job.accountIdentity,
+                conversationId: remoteCid ?? res.conversationId,
+                savedFile: job.savedFile,
+              })
+              .catch(() => {});
+          }
           return {
             handled: true,
             result: { ok: true, job: this.formatSnapshot(job), session: job.session },
@@ -2248,6 +2291,21 @@ export class JobManager {
           job.status = "timed_out";
           job.error = msg;
           job.updatedAt = Date.now();
+          if (!this.disposed) {
+            await this.jobLedger
+              .upsert({
+                jobId,
+                acceptState: "FAILED",
+                status: "timed_out",
+                error: msg,
+                requestedModel: opts.model,
+                reportedModel: job.session.currentModel,
+                authUser: job.authUser,
+                accountIdentity: job.accountIdentity,
+                conversationId: job.remoteConversationId,
+              })
+              .catch(() => {});
+          }
           return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
         }
         if (msg.includes("CURSOR_STALE:") && opts.sessionKey && sessionRecord) {
@@ -2586,7 +2644,7 @@ export class JobManager {
 
       try {
         // Round 1: Blind Parallel Execution (Carbon High + Neon High)
-        const r1CarbonBudget = Math.min(420_000, Math.max(60_000, Math.floor(totalTimeoutMs * 0.6)));
+        const r1CarbonBudget = Math.min(600_000, Math.max(60_000, Math.floor(totalTimeoutMs * 0.6)));
         const r1NeonBudget = Math.min(240_000, Math.max(60_000, Math.floor(totalTimeoutMs * 0.5)));
 
         const [r1CarbonRes, r1NeonRes] = await Promise.all([
@@ -2838,7 +2896,7 @@ export class JobManager {
       (!opts.model && feature !== "create_image") ||
       (typeof opts.model === "string" && /carbon|argon|^auto$|^gemini-auto$/i.test(opts.model.trim()));
     const defaultTimeout =
-      feature === "deep_research" ? 600_000 : isCarbonModel ? 420_000 : 180_000;
+      feature === "deep_research" || isCarbonModel ? 600_000 : 180_000;
     const totalTimeoutMs = opts.timeoutMs ?? defaultTimeout;
     const deadline = Date.now() + totalTimeoutMs;
 

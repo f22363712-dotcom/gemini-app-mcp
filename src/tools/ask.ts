@@ -125,7 +125,7 @@ const ASK_INPUT = {
     .min(5_000)
     .max(7_200_000)
     .optional()
-    .describe("Exact timeout in ms (default 420s Carbon; 180s Neon; 600s deep_research; max 7200s)."),
+    .describe("Exact timeout in ms (default 600s Carbon/deep_research; 180s Neon; max 7200s)."),
 };
 
 const POLL_INPUT = {
